@@ -199,3 +199,12 @@ export async function restorePackage(serial: string, packageName: string): Promi
   }
   return output.trim();
 }
+
+export async function installApk(serial: string, apkPath: string): Promise<string> {
+  const safeSerial = validateSerial(serial);
+  const output = await runAdb(["-s", safeSerial, "install", "-r", apkPath], 120000);
+  if (!output.toLowerCase().includes("success")) {
+    throw new Error(output.trim() || "Falha ao instalar APK.");
+  }
+  return output.trim();
+}

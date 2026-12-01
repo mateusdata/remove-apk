@@ -3,6 +3,7 @@
 import { Adb, AdbDaemonTransport } from "@yume-chan/adb";
 import AdbWebCredentialStore from "@yume-chan/adb-credential-web";
 import { AdbDaemonWebUsbDeviceManager } from "@yume-chan/adb-daemon-webusb";
+import { ReadableStream } from "@yume-chan/stream-extra";
 import type { AndroidPackage } from "./adb";
 import { classifyPackage, type PackageSafety } from "./package-rules";
 
@@ -167,4 +168,65 @@ export async function restoreWebUsbPackage(adb: Adb, packageName: string): Promi
     throw new Error(output.trim() || `Falha ao restaurar ${safePackage}`);
   }
   return output.trim();
+}
+
+export async function installWebUsbApk(
+  adb: Adb,
+  file: File,
+  onProgress?: (percent: number, stage: string) => void,
+): Promise<string> {
+  if (!file.name.toLowerCase().endsWith(".apk")) {
+    throw new Error("Selecione um arquivo com extensão .apk.");
+  }
+
+  const remotePath = `/data/local/tmp/webadb_install_${Date.now()}.apk`;
+  const totalBytes = file.size || 1;
+  const chunkSize = 64 * 1024;
+  let offset = 0;
+
+  onProgress?.(0, "Enviando APK para o celular...");
+
+  const stream = new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      if (offset >= file.size) {
+        controller.close();
+        return;
+      }
+      const slice = file.slice(offset, offset + chunkSize);
+      const buffer = new Uint8Array(await slice.arrayBuffer());
+      offset += buffer.byteLength;
+      onProgress?.(
+        Math.min(95, Math.round((offset / totalBytes) * 95)),
+        "Enviando APK para o celular...",
+      );
+      controller.enqueue(buffer);
+    },
+  });
+
+  const sync = await adb.sync();
+  try {
+    await sync.write({
+      filename: remotePath,
+      file: stream,
+      permission: 0o644,
+    });
+  } finally {
+    await sync.dispose();
+  }
+
+  onProgress?.(98, "Instalando aplicativo no Android...");
+  try {
+    const output = await runShell(adb, `pm install -r ${remotePath}`);
+    if (!output.toLowerCase().includes("success")) {
+      throw new Error(output.trim() || "Falha ao instalar APK.");
+    }
+    onProgress?.(100, "Instalado com sucesso!");
+    return output.trim();
+  } finally {
+    try {
+      await runShell(adb, `rm -f ${remotePath}`);
+    } catch {
+      // ignora erro de limpeza do arquivo temporário
+    }
+  }
 }

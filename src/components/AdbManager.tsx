@@ -1,10 +1,19 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ChangeEvent,
+  type DragEvent,
+} from "react";
 import type { AdbDevice, AndroidPackage } from "@/lib/adb";
 import type { PackageSafety } from "@/lib/package-rules";
 import {
   connectWebUsbDevice,
+  installWebUsbApk,
   isWebUsbSupported,
   listWebUsbPackages,
   restoreWebUsbPackage,
@@ -15,12 +24,20 @@ import {
 type ConnectionMode = "webusb" | "local";
 type RemovableTab = "all" | "user" | "safe" | "caution" | "removed";
 
+const IS_DEV = process.env.NODE_ENV === "development";
+
 const BADGE_STYLE: Record<PackageSafety, string> = {
   safe: "bg-emerald-500/15 text-emerald-300 border-emerald-500/30",
   user: "bg-sky-500/15 text-sky-300 border-sky-500/30",
   caution: "bg-amber-500/15 text-amber-300 border-amber-500/30",
   blocked: "bg-rose-500/15 text-rose-300 border-rose-500/30",
 };
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
 
 export default function AdbManager() {
   const [mode, setMode] = useState<ConnectionMode>("webusb");
@@ -33,10 +50,20 @@ export default function AdbManager() {
   );
   const [connectingWebUsb, setConnectingWebUsb] = useState<boolean>(false);
 
-  // Local ADB state
+  // Local ADB state (apenas em desenvolvimento)
   const [localDevices, setLocalDevices] = useState<AdbDevice[]>([]);
   const [selectedLocalSerial, setSelectedLocalSerial] = useState<string>("");
   const [loadingLocalDevices, setLoadingLocalDevices] = useState<boolean>(false);
+
+  // APK installer state
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const [isDraggingApk, setIsDraggingApk] = useState<boolean>(false);
+  const [installingApk, setInstallingApk] = useState<{
+    fileName: string;
+    size: number;
+    percent: number;
+    stage: string;
+  } | null>(null);
 
   // Shared state
   const [packages, setPackages] = useState<AndroidPackage[]>([]);
@@ -195,6 +222,119 @@ export default function AdbManager() {
 
   const isConnected = mode === "webusb" ? Boolean(webDeviceInfo) : Boolean(selectedLocalSerial);
 
+  const handleInstallApkFile = useCallback(
+    async (file: File) => {
+      if (!isConnected) {
+        setStatusMessage({
+          type: "error",
+          text: "Conecte um celular antes de instalar um APK.",
+        });
+        return;
+      }
+      if (!file.name.toLowerCase().endsWith(".apk")) {
+        setStatusMessage({
+          type: "error",
+          text: `Arquivo inválido ("${file.name}"). Selecione um arquivo .apk.`,
+        });
+        return;
+      }
+
+      setStatusMessage(null);
+      setInstallingApk({
+        fileName: file.name,
+        size: file.size,
+        percent: 5,
+        stage: "Preparando envio...",
+      });
+
+      try {
+        if (mode === "webusb") {
+          const session = webSessionRef.current;
+          if (!session) throw new Error("Dispositivo WebUSB desconectado.");
+          const result = await installWebUsbApk(session.adb, file, (percent, stage) => {
+            setInstallingApk({
+              fileName: file.name,
+              size: file.size,
+              percent,
+              stage,
+            });
+          });
+          setStatusMessage({
+            type: "ok",
+            text: `APK instalado: ${file.name} (${result})`,
+          });
+          await loadWebUsbPackages();
+        } else {
+          setInstallingApk({
+            fileName: file.name,
+            size: file.size,
+            percent: 45,
+            stage: "Enviando e instalando via ADB local...",
+          });
+          const formData = new FormData();
+          formData.append("serial", selectedLocalSerial);
+          formData.append("file", file);
+
+          const res = await fetch("/api/packages/install", {
+            method: "POST",
+            body: formData,
+          });
+          const data = (await res.json()) as { ok?: boolean; result?: string; error?: string };
+          if (!res.ok) throw new Error(data.error || "Falha ao instalar APK.");
+
+          setStatusMessage({
+            type: "ok",
+            text: `APK instalado: ${file.name} (${data.result || "Success"})`,
+          });
+          await fetchLocalPackages(selectedLocalSerial);
+        }
+      } catch (err) {
+        setStatusMessage({
+          type: "error",
+          text: err instanceof Error ? err.message : "Erro ao instalar APK.",
+        });
+      } finally {
+        setInstallingApk(null);
+        if (fileInputRef.current) {
+          fileInputRef.current.value = "";
+        }
+      }
+    },
+    [isConnected, mode, selectedLocalSerial, loadWebUsbPackages, fetchLocalPackages],
+  );
+
+  function onFileInputChange(e: ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    if (file) {
+      void handleInstallApkFile(file);
+    }
+  }
+
+  function onDropApk(e: DragEvent<HTMLDivElement>) {
+    e.preventDefault();
+    e.stopPropagation();
+    setIsDraggingApk(false);
+    if (installingApk) return;
+    const file = e.dataTransfer.files?.[0];
+    if (file) {
+      void handleInstallApkFile(file);
+    }
+  }
+
+  function onDragOverApk(e: DragEvent<HTMLDivElement>) {
+    e.preventDefault();
+    e.stopPropagation();
+    if (!installingApk && !isDraggingApk) {
+      setIsDraggingApk(true);
+    }
+  }
+
+  function onDragLeaveApk(e: DragEvent<HTMLDivElement>) {
+    e.preventDefault();
+    e.stopPropagation();
+    setIsDraggingApk(false);
+  }
+
   const counts = useMemo(() => {
     const installed = packages.filter((p) => p.isInstalled);
     const removableInstalled = installed.filter((p) => p.safety !== "blocked");
@@ -330,35 +470,37 @@ export default function AdbManager() {
               ADB App Manager &amp; Debloater
             </h1>
             <p className="mt-1 text-sm text-zinc-400">
-              Apps removíveis à esquerda (por categoria) e pacotes críticos do sistema bloqueados à
-              direita — funciona direto no navegador via WebUSB (Vercel) ou ADB local.
+              Instale APKs, remova apps à esquerda e mantenha pacotes críticos do sistema protegidos
+              à direita — direto pelo navegador via WebUSB.
             </p>
           </div>
 
-          <div className="inline-flex rounded-lg border border-zinc-800 bg-zinc-900 p-1">
-            <button
-              type="button"
-              onClick={() => setMode("webusb")}
-              className={`rounded-md px-3 py-1.5 text-xs font-medium transition ${
-                mode === "webusb"
-                  ? "bg-sky-600 text-white"
-                  : "text-zinc-400 hover:text-zinc-200"
-              }`}
-            >
-              WebUSB (Navegador)
-            </button>
-            <button
-              type="button"
-              onClick={() => setMode("local")}
-              className={`rounded-md px-3 py-1.5 text-xs font-medium transition ${
-                mode === "local"
-                  ? "bg-sky-600 text-white"
-                  : "text-zinc-400 hover:text-zinc-200"
-              }`}
-            >
-              ADB Local (Servidor)
-            </button>
-          </div>
+          {IS_DEV && (
+            <div className="inline-flex rounded-lg border border-zinc-800 bg-zinc-900 p-1">
+              <button
+                type="button"
+                onClick={() => setMode("webusb")}
+                className={`rounded-md px-3 py-1.5 text-xs font-medium transition ${
+                  mode === "webusb"
+                    ? "bg-sky-600 text-white"
+                    : "text-zinc-400 hover:text-zinc-200"
+                }`}
+              >
+                WebUSB (Navegador)
+              </button>
+              <button
+                type="button"
+                onClick={() => setMode("local")}
+                className={`rounded-md px-3 py-1.5 text-xs font-medium transition ${
+                  mode === "local"
+                    ? "bg-sky-600 text-white"
+                    : "text-zinc-400 hover:text-zinc-200"
+                }`}
+              >
+                ADB Local (Dev)
+              </button>
+            </div>
+          )}
         </header>
 
         {/* Painel de Conexão */}
@@ -489,6 +631,72 @@ export default function AdbManager() {
               tela do celular e clique em Atualizar dispositivos.
             </p>
           )}
+        </section>
+
+        {/* Área de Instalação de APK (Drag & Drop ou Clique) */}
+        <section className="mb-6">
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept=".apk,application/vnd.android.package-archive"
+            onChange={onFileInputChange}
+            className="hidden"
+          />
+          <div
+            role="button"
+            tabIndex={0}
+            onClick={() => {
+              if (!installingApk && isConnected) {
+                fileInputRef.current?.click();
+              }
+            }}
+            onKeyDown={(e) => {
+              if ((e.key === "Enter" || e.key === " ") && !installingApk && isConnected) {
+                e.preventDefault();
+                fileInputRef.current?.click();
+              }
+            }}
+            onDrop={onDropApk}
+            onDragOver={onDragOverApk}
+            onDragLeave={onDragLeaveApk}
+            className={`rounded-xl border-2 border-dashed p-5 text-center transition ${
+              !isConnected
+                ? "cursor-not-allowed border-zinc-800 bg-zinc-900/30 opacity-60"
+                : installingApk
+                  ? "cursor-wait border-sky-500/50 bg-sky-950/20"
+                  : isDraggingApk
+                    ? "cursor-copy border-sky-400 bg-sky-500/15"
+                    : "cursor-pointer border-zinc-700 bg-zinc-900/40 hover:border-sky-500/60 hover:bg-zinc-900/80"
+            }`}
+          >
+            {installingApk ? (
+              <div className="mx-auto max-w-md">
+                <p className="text-sm font-medium text-sky-200">
+                  {installingApk.stage} ({installingApk.percent}%)
+                </p>
+                <p className="mt-0.5 text-xs text-zinc-400">
+                  {installingApk.fileName} — {formatBytes(installingApk.size)}
+                </p>
+                <div className="mt-3 h-2 w-full overflow-hidden rounded-full bg-zinc-800">
+                  <div
+                    className="h-full rounded-full bg-sky-500 transition-all duration-200"
+                    style={{ width: `${installingApk.percent}%` }}
+                  />
+                </div>
+              </div>
+            ) : (
+              <div>
+                <p className="text-sm font-medium text-zinc-100">
+                  Instalar aplicativo (.apk)
+                </p>
+                <p className="mt-1 text-xs text-zinc-400">
+                  {isConnected
+                    ? "Arraste e solte um arquivo .apk aqui ou clique para escolher nas suas pastas — a instalação inicia automaticamente."
+                    : "Conecte o celular acima para habilitar a instalação de arquivos .apk."}
+                </p>
+              </div>
+            )}
+          </div>
         </section>
 
         {/* Feedback */}
