@@ -1,9 +1,18 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { AdbDevice, AndroidPackage } from "@/lib/adb";
 import type { PackageSafety } from "@/lib/package-rules";
+import {
+  connectWebUsbDevice,
+  isWebUsbSupported,
+  listWebUsbPackages,
+  restoreWebUsbPackage,
+  uninstallWebUsbPackage,
+  type WebUsbSession,
+} from "@/lib/webadb";
 
+type ConnectionMode = "webusb" | "local";
 type RemovableTab = "all" | "user" | "safe" | "caution" | "removed";
 
 const BADGE_STYLE: Record<PackageSafety, string> = {
@@ -14,10 +23,23 @@ const BADGE_STYLE: Record<PackageSafety, string> = {
 };
 
 export default function AdbManager() {
-  const [devices, setDevices] = useState<AdbDevice[]>([]);
-  const [selectedSerial, setSelectedSerial] = useState<string>("");
+  const [mode, setMode] = useState<ConnectionMode>("webusb");
+  const [webUsbAvailable, setWebUsbAvailable] = useState<boolean>(true);
+
+  // WebUSB state
+  const webSessionRef = useRef<WebUsbSession | null>(null);
+  const [webDeviceInfo, setWebDeviceInfo] = useState<{ serial: string; model: string | null } | null>(
+    null,
+  );
+  const [connectingWebUsb, setConnectingWebUsb] = useState<boolean>(false);
+
+  // Local ADB state
+  const [localDevices, setLocalDevices] = useState<AdbDevice[]>([]);
+  const [selectedLocalSerial, setSelectedLocalSerial] = useState<string>("");
+  const [loadingLocalDevices, setLoadingLocalDevices] = useState<boolean>(false);
+
+  // Shared state
   const [packages, setPackages] = useState<AndroidPackage[]>([]);
-  const [loadingDevices, setLoadingDevices] = useState<boolean>(true);
   const [loadingPackages, setLoadingPackages] = useState<boolean>(false);
   const [busyPackage, setBusyPackage] = useState<string | null>(null);
   const [searchRemovable, setSearchRemovable] = useState<string>("");
@@ -28,16 +50,90 @@ export default function AdbManager() {
     text: string;
   } | null>(null);
 
-  const fetchDevices = useCallback(async () => {
-    setLoadingDevices(true);
+  useEffect(() => {
+    setWebUsbAvailable(isWebUsbSupported());
+  }, []);
+
+  const loadWebUsbPackages = useCallback(async () => {
+    const session = webSessionRef.current;
+    if (!session) {
+      setPackages([]);
+      return;
+    }
+    setLoadingPackages(true);
+    try {
+      const list = await listWebUsbPackages(session.adb);
+      setPackages(list);
+    } catch (err) {
+      setStatusMessage({
+        type: "error",
+        text: err instanceof Error ? err.message : "Erro ao listar pacotes via WebUSB.",
+      });
+    } finally {
+      setLoadingPackages(false);
+    }
+  }, []);
+
+  const handleConnectWebUsb = useCallback(async () => {
+    setConnectingWebUsb(true);
+    setStatusMessage(null);
+    try {
+      if (webSessionRef.current) {
+        try {
+          await webSessionRef.current.adb.close();
+        } catch {
+          // ignore close error
+        }
+        webSessionRef.current = null;
+        setWebDeviceInfo(null);
+      }
+
+      const session = await connectWebUsbDevice();
+      if (!session) return;
+
+      webSessionRef.current = session;
+      setWebDeviceInfo({ serial: session.serial, model: session.model });
+      setStatusMessage({
+        type: "ok",
+        text: `Conectado via WebUSB: ${session.model ? `${session.model} (${session.serial})` : session.serial}`,
+      });
+      await loadWebUsbPackages();
+    } catch (err) {
+      setWebDeviceInfo(null);
+      setPackages([]);
+      setStatusMessage({
+        type: "error",
+        text: err instanceof Error ? err.message : "Erro ao conectar via WebUSB.",
+      });
+    } finally {
+      setConnectingWebUsb(false);
+    }
+  }, [loadWebUsbPackages]);
+
+  const handleDisconnectWebUsb = useCallback(async () => {
+    if (webSessionRef.current) {
+      try {
+        await webSessionRef.current.adb.close();
+      } catch {
+        // ignore
+      }
+      webSessionRef.current = null;
+    }
+    setWebDeviceInfo(null);
+    setPackages([]);
+    setStatusMessage({ type: "ok", text: "Dispositivo WebUSB desconectado." });
+  }, []);
+
+  const fetchLocalDevices = useCallback(async () => {
+    setLoadingLocalDevices(true);
     setStatusMessage(null);
     try {
       const res = await fetch("/api/devices", { cache: "no-store" });
       const data = (await res.json()) as { devices?: AdbDevice[]; error?: string };
-      if (!res.ok) throw new Error(data.error || "Falha ao consultar dispositivos ADB.");
+      if (!res.ok) throw new Error(data.error || "Falha ao consultar dispositivos ADB locais.");
       const list = data.devices ?? [];
-      setDevices(list);
-      setSelectedSerial((prev) => {
+      setLocalDevices(list);
+      setSelectedLocalSerial((prev) => {
         if (prev && list.some((d) => d.serial === prev && d.state === "device")) {
           return prev;
         }
@@ -45,18 +141,18 @@ export default function AdbManager() {
         return ready ? ready.serial : "";
       });
     } catch (err) {
-      setDevices([]);
-      setSelectedSerial("");
+      setLocalDevices([]);
+      setSelectedLocalSerial("");
       setStatusMessage({
         type: "error",
-        text: err instanceof Error ? err.message : "Erro ao listar dispositivos.",
+        text: err instanceof Error ? err.message : "Erro ao listar dispositivos locais.",
       });
     } finally {
-      setLoadingDevices(false);
+      setLoadingLocalDevices(false);
     }
   }, []);
 
-  const fetchPackages = useCallback(async (serial: string) => {
+  const fetchLocalPackages = useCallback(async (serial: string) => {
     if (!serial) {
       setPackages([]);
       return;
@@ -81,12 +177,23 @@ export default function AdbManager() {
   }, []);
 
   useEffect(() => {
-    void fetchDevices();
-  }, [fetchDevices]);
+    setStatusMessage(null);
+    if (mode === "local") {
+      void fetchLocalDevices();
+    } else if (webSessionRef.current) {
+      void loadWebUsbPackages();
+    } else {
+      setPackages([]);
+    }
+  }, [mode, fetchLocalDevices, loadWebUsbPackages]);
 
   useEffect(() => {
-    void fetchPackages(selectedSerial);
-  }, [selectedSerial, fetchPackages]);
+    if (mode === "local") {
+      void fetchLocalPackages(selectedLocalSerial);
+    }
+  }, [mode, selectedLocalSerial, fetchLocalPackages]);
+
+  const isConnected = mode === "webusb" ? Boolean(webDeviceInfo) : Boolean(selectedLocalSerial);
 
   const counts = useMemo(() => {
     const installed = packages.filter((p) => p.isInstalled);
@@ -132,7 +239,7 @@ export default function AdbManager() {
   }, [packages, searchBlocked]);
 
   async function handleUninstall(pkg: AndroidPackage) {
-    if (!selectedSerial || !pkg.canUninstall) return;
+    if (!isConnected || !pkg.canUninstall) return;
 
     const confirmText =
       pkg.safety === "caution"
@@ -144,18 +251,26 @@ export default function AdbManager() {
     setBusyPackage(pkg.packageName);
     setStatusMessage(null);
     try {
-      const res = await fetch("/api/packages/uninstall", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ serial: selectedSerial, packageName: pkg.packageName }),
-      });
-      const data = (await res.json()) as { ok?: boolean; result?: string; error?: string };
-      if (!res.ok) throw new Error(data.error || "Falha ao remover pacote.");
-      setStatusMessage({
-        type: "ok",
-        text: `Removido: ${pkg.packageName} (${data.result || "Success"})`,
-      });
-      await fetchPackages(selectedSerial);
+      if (mode === "webusb") {
+        const session = webSessionRef.current;
+        if (!session) throw new Error("Dispositivo WebUSB desconectado.");
+        const result = await uninstallWebUsbPackage(session.adb, pkg.packageName);
+        setStatusMessage({ type: "ok", text: `Removido: ${pkg.packageName} (${result})` });
+        await loadWebUsbPackages();
+      } else {
+        const res = await fetch("/api/packages/uninstall", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ serial: selectedLocalSerial, packageName: pkg.packageName }),
+        });
+        const data = (await res.json()) as { ok?: boolean; result?: string; error?: string };
+        if (!res.ok) throw new Error(data.error || "Falha ao remover pacote.");
+        setStatusMessage({
+          type: "ok",
+          text: `Removido: ${pkg.packageName} (${data.result || "Success"})`,
+        });
+        await fetchLocalPackages(selectedLocalSerial);
+      }
     } catch (err) {
       setStatusMessage({
         type: "error",
@@ -167,22 +282,27 @@ export default function AdbManager() {
   }
 
   async function handleRestore(pkg: AndroidPackage) {
-    if (!selectedSerial) return;
+    if (!isConnected) return;
     setBusyPackage(pkg.packageName);
     setStatusMessage(null);
     try {
-      const res = await fetch("/api/packages/restore", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ serial: selectedSerial, packageName: pkg.packageName }),
-      });
-      const data = (await res.json()) as { ok?: boolean; result?: string; error?: string };
-      if (!res.ok) throw new Error(data.error || "Falha ao restaurar pacote.");
-      setStatusMessage({
-        type: "ok",
-        text: `Restaurado: ${pkg.packageName}`,
-      });
-      await fetchPackages(selectedSerial);
+      if (mode === "webusb") {
+        const session = webSessionRef.current;
+        if (!session) throw new Error("Dispositivo WebUSB desconectado.");
+        await restoreWebUsbPackage(session.adb, pkg.packageName);
+        setStatusMessage({ type: "ok", text: `Restaurado: ${pkg.packageName}` });
+        await loadWebUsbPackages();
+      } else {
+        const res = await fetch("/api/packages/restore", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ serial: selectedLocalSerial, packageName: pkg.packageName }),
+        });
+        const data = (await res.json()) as { ok?: boolean; result?: string; error?: string };
+        if (!res.ok) throw new Error(data.error || "Falha ao restaurar pacote.");
+        setStatusMessage({ type: "ok", text: `Restaurado: ${pkg.packageName}` });
+        await fetchLocalPackages(selectedLocalSerial);
+      }
     } catch (err) {
       setStatusMessage({
         type: "error",
@@ -211,68 +331,159 @@ export default function AdbManager() {
             </h1>
             <p className="mt-1 text-sm text-zinc-400">
               Apps removíveis à esquerda (por categoria) e pacotes críticos do sistema bloqueados à
-              direita — funciona com qualquer aparelho Android via ADB.
+              direita — funciona direto no navegador via WebUSB (Vercel) ou ADB local.
             </p>
           </div>
-          <button
-            type="button"
-            onClick={() => void fetchDevices()}
-            disabled={loadingDevices}
-            className="inline-flex items-center justify-center rounded-lg border border-zinc-700 bg-zinc-900 px-4 py-2 text-sm font-medium text-zinc-100 transition hover:bg-zinc-800 disabled:opacity-50"
-          >
-            {loadingDevices ? "Verificando ADB..." : "Atualizar dispositivos"}
-          </button>
+
+          <div className="inline-flex rounded-lg border border-zinc-800 bg-zinc-900 p-1">
+            <button
+              type="button"
+              onClick={() => setMode("webusb")}
+              className={`rounded-md px-3 py-1.5 text-xs font-medium transition ${
+                mode === "webusb"
+                  ? "bg-sky-600 text-white"
+                  : "text-zinc-400 hover:text-zinc-200"
+              }`}
+            >
+              WebUSB (Navegador)
+            </button>
+            <button
+              type="button"
+              onClick={() => setMode("local")}
+              className={`rounded-md px-3 py-1.5 text-xs font-medium transition ${
+                mode === "local"
+                  ? "bg-sky-600 text-white"
+                  : "text-zinc-400 hover:text-zinc-200"
+              }`}
+            >
+              ADB Local (Servidor)
+            </button>
+          </div>
         </header>
 
-        {/* Seletor de dispositivo */}
+        {/* Painel de Conexão */}
         <section className="mb-6 rounded-xl border border-zinc-800 bg-zinc-900/60 p-4">
-          <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-            <div className="flex flex-1 flex-col gap-1">
-              <label
-                htmlFor="device-select"
-                className="text-xs font-medium uppercase text-zinc-400"
-              >
-                Dispositivo conectado via ADB
-              </label>
-              {devices.length === 0 ? (
-                <p className="text-sm text-zinc-400">
-                  Nenhum celular detectado. Conecte o cabo USB com{" "}
-                  <strong className="text-zinc-200">Depuração USB</strong> ativada e clique em
-                  &ldquo;Atualizar dispositivos&rdquo;.
-                </p>
-              ) : (
-                <select
-                  id="device-select"
-                  value={selectedSerial}
-                  onChange={(e) => setSelectedSerial(e.target.value)}
-                  className="mt-1 max-w-md rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm text-zinc-100 focus:border-sky-500 focus:outline-none"
-                >
-                  {devices.map((d) => (
-                    <option
-                      key={d.serial}
-                      value={d.state === "device" ? d.serial : ""}
-                      disabled={d.state !== "device"}
+          {mode === "webusb" ? (
+            <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+              <div className="flex flex-1 flex-col gap-1">
+                <span className="text-xs font-medium uppercase text-zinc-400">
+                  Conexão direta via WebUSB (sem instalar ADB)
+                </span>
+                {!webUsbAvailable ? (
+                  <p className="text-sm text-amber-300">
+                    WebUSB indisponível neste navegador. Use Google Chrome, Edge ou Brave em
+                    HTTPS/localhost.
+                  </p>
+                ) : webDeviceInfo ? (
+                  <p className="text-sm text-emerald-300">
+                    Conectado:{" "}
+                    <strong className="text-white">
+                      {webDeviceInfo.model
+                        ? `${webDeviceInfo.model} (${webDeviceInfo.serial})`
+                        : webDeviceInfo.serial}
+                    </strong>
+                  </p>
+                ) : (
+                  <p className="text-sm text-zinc-400">
+                    Pluge o celular no USB com{" "}
+                    <strong className="text-zinc-200">Depuração USB</strong> ativa e clique em{" "}
+                    <strong className="text-zinc-200">Conectar via USB</strong>. Se o ADB local
+                    estiver aberto no PC, rode <code className="text-zinc-200">adb kill-server</code>{" "}
+                    antes.
+                  </p>
+                )}
+              </div>
+
+              <div className="flex shrink-0 flex-wrap items-center gap-2">
+                {webDeviceInfo ? (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => void loadWebUsbPackages()}
+                      disabled={loadingPackages}
+                      className="rounded-lg bg-sky-600 px-4 py-2 text-sm font-medium text-white transition hover:bg-sky-500 disabled:opacity-50"
                     >
-                      {d.model ? `${d.model} (${d.serial})` : d.serial} — [{d.state}]
-                    </option>
-                  ))}
-                </select>
-              )}
+                      {loadingPackages ? "Carregando..." : "Recarregar apps"}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleDisconnectWebUsb()}
+                      className="rounded-lg border border-zinc-700 bg-zinc-900 px-4 py-2 text-sm font-medium text-zinc-200 transition hover:bg-zinc-800"
+                    >
+                      Desconectar
+                    </button>
+                  </>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => void handleConnectWebUsb()}
+                    disabled={!webUsbAvailable || connectingWebUsb}
+                    className="rounded-lg bg-sky-600 px-4 py-2 text-sm font-medium text-white transition hover:bg-sky-500 disabled:opacity-50"
+                  >
+                    {connectingWebUsb ? "Aguardando autorização no celular..." : "Conectar via USB"}
+                  </button>
+                )}
+              </div>
             </div>
+          ) : (
+            <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+              <div className="flex flex-1 flex-col gap-1">
+                <label
+                  htmlFor="device-select"
+                  className="text-xs font-medium uppercase text-zinc-400"
+                >
+                  Dispositivo conectado via ADB local (USB ou Tailscale/Wi-Fi)
+                </label>
+                {localDevices.length === 0 ? (
+                  <p className="text-sm text-zinc-400">
+                    Nenhum celular detectado no servidor local. Este modo funciona rodando{" "}
+                    <code className="text-zinc-200">npm run dev</code> na sua máquina com ADB
+                    instalado.
+                  </p>
+                ) : (
+                  <select
+                    id="device-select"
+                    value={selectedLocalSerial}
+                    onChange={(e) => setSelectedLocalSerial(e.target.value)}
+                    className="mt-1 max-w-md rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm text-zinc-100 focus:border-sky-500 focus:outline-none"
+                  >
+                    {localDevices.map((d) => (
+                      <option
+                        key={d.serial}
+                        value={d.state === "device" ? d.serial : ""}
+                        disabled={d.state !== "device"}
+                      >
+                        {d.model ? `${d.model} (${d.serial})` : d.serial} — [{d.state}]
+                      </option>
+                    ))}
+                  </select>
+                )}
+              </div>
 
-            {selectedSerial && (
-              <button
-                type="button"
-                onClick={() => void fetchPackages(selectedSerial)}
-                disabled={loadingPackages}
-                className="rounded-lg bg-sky-600 px-4 py-2 text-sm font-medium text-white transition hover:bg-sky-500 disabled:opacity-50"
-              >
-                {loadingPackages ? "Carregando apps..." : "Recarregar apps"}
-              </button>
-            )}
-          </div>
+              <div className="flex shrink-0 items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => void fetchLocalDevices()}
+                  disabled={loadingLocalDevices}
+                  className="rounded-lg border border-zinc-700 bg-zinc-900 px-4 py-2 text-sm font-medium text-zinc-100 transition hover:bg-zinc-800 disabled:opacity-50"
+                >
+                  {loadingLocalDevices ? "Verificando..." : "Atualizar dispositivos"}
+                </button>
+                {selectedLocalSerial && (
+                  <button
+                    type="button"
+                    onClick={() => void fetchLocalPackages(selectedLocalSerial)}
+                    disabled={loadingPackages}
+                    className="rounded-lg bg-sky-600 px-4 py-2 text-sm font-medium text-white transition hover:bg-sky-500 disabled:opacity-50"
+                  >
+                    {loadingPackages ? "Carregando..." : "Recarregar apps"}
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
 
-          {devices.some((d) => d.state === "unauthorized") && (
+          {mode === "local" && localDevices.some((d) => d.state === "unauthorized") && (
             <p className="mt-3 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
               Dispositivo não autorizado: confirme o pop-up &ldquo;Permitir depuração USB&rdquo; na
               tela do celular e clique em Atualizar dispositivos.
@@ -341,12 +552,12 @@ export default function AdbManager() {
               />
             </div>
 
-            <div className="max-h-[70vh] overflow-y-auto divide-y divide-zinc-800/80">
+            <div className="max-h-[70vh] divide-y divide-zinc-800/80 overflow-y-auto">
               {loadingPackages ? (
                 <div className="p-10 text-center text-sm text-zinc-400">
-                  Lendo pacotes do dispositivo via ADB...
+                  Lendo pacotes do dispositivo...
                 </div>
-              ) : !selectedSerial ? (
+              ) : !isConnected ? (
                 <div className="p-10 text-center text-sm text-zinc-500">
                   Conecte um aparelho autorizado para visualizar os aplicativos.
                 </div>
@@ -427,10 +638,10 @@ export default function AdbManager() {
               />
             </div>
 
-            <div className="max-h-[70vh] overflow-y-auto divide-y divide-zinc-800/70">
+            <div className="max-h-[70vh] divide-y divide-zinc-800/70 overflow-y-auto">
               {loadingPackages ? (
                 <div className="p-10 text-center text-sm text-zinc-400">Carregando...</div>
-              ) : !selectedSerial ? (
+              ) : !isConnected ? (
                 <div className="p-10 text-center text-sm text-zinc-500">
                   Pacotes protegidos aparecerão aqui.
                 </div>

@@ -1,12 +1,15 @@
 # remove-apk
 
-Interface web em Next.js para listar, remover (`pm uninstall --user 0`) e restaurar (`cmd package install-existing`) aplicativos Android via ADB, com bloqueio automático de pacotes críticos do sistema.
+Interface web em Next.js para listar, remover (`pm uninstall --user 0`) e restaurar (`cmd package install-existing`) aplicativos Android com proteção automática para pacotes críticos do sistema.
 
-## Como rodar
+## Modos suportados
+
+- **WebUSB (Navegador — padrão, funciona na Vercel):** conecta direto pelo Chrome/Edge via USB sem precisar instalar ADB no PC. *(Se o ADB local estiver rodando, execute `adb kill-server` antes.)*
+- **ADB Local (Servidor):** para uso local via `npm run dev` com USB ou ADB por Wi-Fi/Tailscale.
+
+## Como rodar localmente
 
 ```bash
 npm install
 npm run dev
 ```
-
-Abra `http://localhost:3000` com o celular conectado via USB (Depuração USB) ou via Wi-Fi / Tailscale (`adb connect`).
