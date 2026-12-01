@@ -1,0 +1,477 @@
+"use client";
+
+import { useCallback, useEffect, useMemo, useState } from "react";
+import type { AdbDevice, AndroidPackage } from "@/lib/adb";
+import type { PackageSafety } from "@/lib/package-rules";
+
+type RemovableTab = "all" | "user" | "safe" | "caution" | "removed";
+
+const BADGE_STYLE: Record<PackageSafety, string> = {
+  safe: "bg-emerald-500/15 text-emerald-300 border-emerald-500/30",
+  user: "bg-sky-500/15 text-sky-300 border-sky-500/30",
+  caution: "bg-amber-500/15 text-amber-300 border-amber-500/30",
+  blocked: "bg-rose-500/15 text-rose-300 border-rose-500/30",
+};
+
+export default function AdbManager() {
+  const [devices, setDevices] = useState<AdbDevice[]>([]);
+  const [selectedSerial, setSelectedSerial] = useState<string>("");
+  const [packages, setPackages] = useState<AndroidPackage[]>([]);
+  const [loadingDevices, setLoadingDevices] = useState<boolean>(true);
+  const [loadingPackages, setLoadingPackages] = useState<boolean>(false);
+  const [busyPackage, setBusyPackage] = useState<string | null>(null);
+  const [searchRemovable, setSearchRemovable] = useState<string>("");
+  const [searchBlocked, setSearchBlocked] = useState<string>("");
+  const [tab, setTab] = useState<RemovableTab>("all");
+  const [statusMessage, setStatusMessage] = useState<{
+    type: "ok" | "error";
+    text: string;
+  } | null>(null);
+
+  const fetchDevices = useCallback(async () => {
+    setLoadingDevices(true);
+    setStatusMessage(null);
+    try {
+      const res = await fetch("/api/devices", { cache: "no-store" });
+      const data = (await res.json()) as { devices?: AdbDevice[]; error?: string };
+      if (!res.ok) throw new Error(data.error || "Falha ao consultar dispositivos ADB.");
+      const list = data.devices ?? [];
+      setDevices(list);
+      setSelectedSerial((prev) => {
+        if (prev && list.some((d) => d.serial === prev && d.state === "device")) {
+          return prev;
+        }
+        const ready = list.find((d) => d.state === "device");
+        return ready ? ready.serial : "";
+      });
+    } catch (err) {
+      setDevices([]);
+      setSelectedSerial("");
+      setStatusMessage({
+        type: "error",
+        text: err instanceof Error ? err.message : "Erro ao listar dispositivos.",
+      });
+    } finally {
+      setLoadingDevices(false);
+    }
+  }, []);
+
+  const fetchPackages = useCallback(async (serial: string) => {
+    if (!serial) {
+      setPackages([]);
+      return;
+    }
+    setLoadingPackages(true);
+    try {
+      const res = await fetch(`/api/packages?serial=${encodeURIComponent(serial)}`, {
+        cache: "no-store",
+      });
+      const data = (await res.json()) as { packages?: AndroidPackage[]; error?: string };
+      if (!res.ok) throw new Error(data.error || "Falha ao listar pacotes.");
+      setPackages(data.packages ?? []);
+    } catch (err) {
+      setPackages([]);
+      setStatusMessage({
+        type: "error",
+        text: err instanceof Error ? err.message : "Erro ao carregar pacotes.",
+      });
+    } finally {
+      setLoadingPackages(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void fetchDevices();
+  }, [fetchDevices]);
+
+  useEffect(() => {
+    void fetchPackages(selectedSerial);
+  }, [selectedSerial, fetchPackages]);
+
+  const counts = useMemo(() => {
+    const installed = packages.filter((p) => p.isInstalled);
+    const removableInstalled = installed.filter((p) => p.safety !== "blocked");
+    return {
+      removable: removableInstalled.length,
+      safe: removableInstalled.filter((p) => p.safety === "safe").length,
+      user: removableInstalled.filter((p) => p.safety === "user").length,
+      caution: removableInstalled.filter((p) => p.safety === "caution").length,
+      blocked: installed.filter((p) => p.safety === "blocked").length,
+      removed: packages.filter((p) => !p.isInstalled).length,
+    };
+  }, [packages]);
+
+  const removablePackages = useMemo(() => {
+    const q = searchRemovable.trim().toLowerCase();
+    return packages.filter((pkg) => {
+      if (tab === "removed") {
+        if (pkg.isInstalled) return false;
+      } else {
+        if (!pkg.isInstalled || pkg.safety === "blocked") return false;
+        if (tab !== "all" && pkg.safety !== tab) return false;
+      }
+      if (!q) return true;
+      return (
+        pkg.packageName.toLowerCase().includes(q) ||
+        pkg.reason.toLowerCase().includes(q) ||
+        pkg.label.toLowerCase().includes(q)
+      );
+    });
+  }, [packages, tab, searchRemovable]);
+
+  const blockedPackages = useMemo(() => {
+    const q = searchBlocked.trim().toLowerCase();
+    return packages.filter((pkg) => {
+      if (!pkg.isInstalled || pkg.safety !== "blocked") return false;
+      if (!q) return true;
+      return (
+        pkg.packageName.toLowerCase().includes(q) ||
+        pkg.reason.toLowerCase().includes(q)
+      );
+    });
+  }, [packages, searchBlocked]);
+
+  async function handleUninstall(pkg: AndroidPackage) {
+    if (!selectedSerial || !pkg.canUninstall) return;
+
+    const confirmText =
+      pkg.safety === "caution"
+        ? `ATENÇÃO: "${pkg.packageName}" é um pacote de sistema não classificado.\n\nDeseja remover para o usuário 0? (Você poderá restaurar depois.)`
+        : `Remover "${pkg.packageName}" (${pkg.reason}) para o usuário 0?`;
+
+    if (!window.confirm(confirmText)) return;
+
+    setBusyPackage(pkg.packageName);
+    setStatusMessage(null);
+    try {
+      const res = await fetch("/api/packages/uninstall", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ serial: selectedSerial, packageName: pkg.packageName }),
+      });
+      const data = (await res.json()) as { ok?: boolean; result?: string; error?: string };
+      if (!res.ok) throw new Error(data.error || "Falha ao remover pacote.");
+      setStatusMessage({
+        type: "ok",
+        text: `Removido: ${pkg.packageName} (${data.result || "Success"})`,
+      });
+      await fetchPackages(selectedSerial);
+    } catch (err) {
+      setStatusMessage({
+        type: "error",
+        text: err instanceof Error ? err.message : "Erro ao remover pacote.",
+      });
+    } finally {
+      setBusyPackage(null);
+    }
+  }
+
+  async function handleRestore(pkg: AndroidPackage) {
+    if (!selectedSerial) return;
+    setBusyPackage(pkg.packageName);
+    setStatusMessage(null);
+    try {
+      const res = await fetch("/api/packages/restore", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ serial: selectedSerial, packageName: pkg.packageName }),
+      });
+      const data = (await res.json()) as { ok?: boolean; result?: string; error?: string };
+      if (!res.ok) throw new Error(data.error || "Falha ao restaurar pacote.");
+      setStatusMessage({
+        type: "ok",
+        text: `Restaurado: ${pkg.packageName}`,
+      });
+      await fetchPackages(selectedSerial);
+    } catch (err) {
+      setStatusMessage({
+        type: "error",
+        text: err instanceof Error ? err.message : "Erro ao restaurar pacote.",
+      });
+    } finally {
+      setBusyPackage(null);
+    }
+  }
+
+  const removableTabs: Array<{ id: RemovableTab; label: string; count: number }> = [
+    { id: "all", label: "Todos", count: counts.removable },
+    { id: "user", label: "Usuário", count: counts.user },
+    { id: "safe", label: "Seguros (Bloatware)", count: counts.safe },
+    { id: "caution", label: "Sistema (Cuidado)", count: counts.caution },
+    { id: "removed", label: "Removidos", count: counts.removed },
+  ];
+
+  return (
+    <div className="min-h-screen bg-zinc-950 text-zinc-100">
+      <div className="mx-auto max-w-7xl px-4 py-8 sm:px-6 lg:px-8">
+        <header className="mb-6 flex flex-col gap-4 border-b border-zinc-800 pb-6 sm:flex-row sm:items-center sm:justify-between">
+          <div>
+            <h1 className="text-2xl font-bold tracking-tight text-white">
+              ADB App Manager &amp; Debloater
+            </h1>
+            <p className="mt-1 text-sm text-zinc-400">
+              Apps removíveis à esquerda (por categoria) e pacotes críticos do sistema bloqueados à
+              direita — funciona com qualquer aparelho Android via ADB.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => void fetchDevices()}
+            disabled={loadingDevices}
+            className="inline-flex items-center justify-center rounded-lg border border-zinc-700 bg-zinc-900 px-4 py-2 text-sm font-medium text-zinc-100 transition hover:bg-zinc-800 disabled:opacity-50"
+          >
+            {loadingDevices ? "Verificando ADB..." : "Atualizar dispositivos"}
+          </button>
+        </header>
+
+        {/* Seletor de dispositivo */}
+        <section className="mb-6 rounded-xl border border-zinc-800 bg-zinc-900/60 p-4">
+          <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+            <div className="flex flex-1 flex-col gap-1">
+              <label
+                htmlFor="device-select"
+                className="text-xs font-medium uppercase text-zinc-400"
+              >
+                Dispositivo conectado via ADB
+              </label>
+              {devices.length === 0 ? (
+                <p className="text-sm text-zinc-400">
+                  Nenhum celular detectado. Conecte o cabo USB com{" "}
+                  <strong className="text-zinc-200">Depuração USB</strong> ativada e clique em
+                  &ldquo;Atualizar dispositivos&rdquo;.
+                </p>
+              ) : (
+                <select
+                  id="device-select"
+                  value={selectedSerial}
+                  onChange={(e) => setSelectedSerial(e.target.value)}
+                  className="mt-1 max-w-md rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm text-zinc-100 focus:border-sky-500 focus:outline-none"
+                >
+                  {devices.map((d) => (
+                    <option
+                      key={d.serial}
+                      value={d.state === "device" ? d.serial : ""}
+                      disabled={d.state !== "device"}
+                    >
+                      {d.model ? `${d.model} (${d.serial})` : d.serial} — [{d.state}]
+                    </option>
+                  ))}
+                </select>
+              )}
+            </div>
+
+            {selectedSerial && (
+              <button
+                type="button"
+                onClick={() => void fetchPackages(selectedSerial)}
+                disabled={loadingPackages}
+                className="rounded-lg bg-sky-600 px-4 py-2 text-sm font-medium text-white transition hover:bg-sky-500 disabled:opacity-50"
+              >
+                {loadingPackages ? "Carregando apps..." : "Recarregar apps"}
+              </button>
+            )}
+          </div>
+
+          {devices.some((d) => d.state === "unauthorized") && (
+            <p className="mt-3 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
+              Dispositivo não autorizado: confirme o pop-up &ldquo;Permitir depuração USB&rdquo; na
+              tela do celular e clique em Atualizar dispositivos.
+            </p>
+          )}
+        </section>
+
+        {/* Feedback */}
+        {statusMessage && (
+          <div
+            className={`mb-6 rounded-xl border px-4 py-3 text-sm ${
+              statusMessage.type === "ok"
+                ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-200"
+                : "border-rose-500/30 bg-rose-500/10 text-rose-200"
+            }`}
+          >
+            {statusMessage.text}
+          </div>
+        )}
+
+        {/* Resumo */}
+        <section className="mb-6 grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
+          <StatCard title="Removíveis" value={counts.removable} accent="text-white" />
+          <StatCard title="Usuário" value={counts.user} accent="text-sky-400" />
+          <StatCard title="Seguros" value={counts.safe} accent="text-emerald-400" />
+          <StatCard title="Cuidado" value={counts.caution} accent="text-amber-400" />
+          <StatCard title="Protegidos" value={counts.blocked} accent="text-rose-400" />
+          <StatCard title="Removidos" value={counts.removed} accent="text-zinc-400" />
+        </section>
+
+        {/* Layout lado a lado: Esquerda = Removíveis | Direita = Protegidos */}
+        <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
+          {/* Coluna Esquerda: Apps Normais / Removíveis */}
+          <section className="flex flex-col overflow-hidden rounded-xl border border-zinc-800 bg-zinc-900/40 lg:col-span-7">
+            <div className="border-b border-zinc-800 bg-zinc-900/80 p-4">
+              <div className="mb-3 flex items-center justify-between gap-2">
+                <h2 className="text-base font-semibold text-white">
+                  Apps Removíveis ({counts.removable})
+                </h2>
+                <span className="text-xs text-zinc-400">Pode desinstalar ou restaurar</span>
+              </div>
+
+              <div className="mb-3 flex flex-wrap gap-1.5">
+                {removableTabs.map((t) => (
+                  <button
+                    key={t.id}
+                    type="button"
+                    onClick={() => setTab(t.id)}
+                    className={`rounded-lg px-2.5 py-1 text-xs font-medium transition ${
+                      tab === t.id
+                        ? "bg-zinc-100 text-zinc-950"
+                        : "border border-zinc-800 bg-zinc-950/60 text-zinc-300 hover:bg-zinc-800"
+                    }`}
+                  >
+                    {t.label} ({t.count})
+                  </button>
+                ))}
+              </div>
+
+              <input
+                type="search"
+                value={searchRemovable}
+                onChange={(e) => setSearchRemovable(e.target.value)}
+                placeholder="Buscar app removível (ex: tiktok, youtube, bixby)..."
+                className="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 text-sm text-zinc-100 placeholder-zinc-500 focus:border-sky-500 focus:outline-none"
+              />
+            </div>
+
+            <div className="max-h-[70vh] overflow-y-auto divide-y divide-zinc-800/80">
+              {loadingPackages ? (
+                <div className="p-10 text-center text-sm text-zinc-400">
+                  Lendo pacotes do dispositivo via ADB...
+                </div>
+              ) : !selectedSerial ? (
+                <div className="p-10 text-center text-sm text-zinc-500">
+                  Conecte um aparelho autorizado para visualizar os aplicativos.
+                </div>
+              ) : removablePackages.length === 0 ? (
+                <div className="p-10 text-center text-sm text-zinc-500">
+                  Nenhum aplicativo encontrado nessa categoria.
+                </div>
+              ) : (
+                removablePackages.map((pkg) => {
+                  const isBusy = busyPackage === pkg.packageName;
+                  return (
+                    <div
+                      key={pkg.packageName}
+                      className="flex items-center justify-between gap-3 px-4 py-3 transition hover:bg-zinc-900/80"
+                    >
+                      <div className="min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <code className="truncate text-sm font-semibold text-zinc-100">
+                            {pkg.packageName}
+                          </code>
+                          <span
+                            className={`rounded-full border px-2 py-0.5 text-[11px] font-medium ${BADGE_STYLE[pkg.safety]}`}
+                          >
+                            {pkg.label}
+                          </span>
+                        </div>
+                        <p className="mt-1 text-xs text-zinc-400">{pkg.reason}</p>
+                      </div>
+
+                      <div className="shrink-0">
+                        {!pkg.isInstalled ? (
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() => void handleRestore(pkg)}
+                            className="rounded-lg border border-emerald-500/40 bg-emerald-500/15 px-3 py-1.5 text-xs font-medium text-emerald-200 transition hover:bg-emerald-500/25 disabled:opacity-50"
+                          >
+                            {isBusy ? "Restaurando..." : "Restaurar"}
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() => void handleUninstall(pkg)}
+                            className={`rounded-lg px-3 py-1.5 text-xs font-medium transition disabled:opacity-50 ${
+                              pkg.safety === "caution"
+                                ? "border border-amber-500/40 bg-amber-500/15 text-amber-200 hover:bg-amber-500/25"
+                                : "border border-rose-500/40 bg-rose-500/15 text-rose-200 hover:bg-rose-500/25"
+                            }`}
+                          >
+                            {isBusy ? "Removendo..." : "Remover"}
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })
+              )}
+            </div>
+          </section>
+
+          {/* Coluna Direita: Protegidos do Sistema */}
+          <section className="flex flex-col overflow-hidden rounded-xl border border-rose-900/40 bg-zinc-900/40 lg:col-span-5">
+            <div className="border-b border-rose-900/40 bg-rose-950/20 p-4">
+              <div className="mb-3 flex items-center justify-between gap-2">
+                <h2 className="text-base font-semibold text-rose-200">
+                  🔒 Protegidos do Sistema ({counts.blocked})
+                </h2>
+                <span className="text-xs text-rose-300/70">Bloqueados contra remoção</span>
+              </div>
+
+              <input
+                type="search"
+                value={searchBlocked}
+                onChange={(e) => setSearchBlocked(e.target.value)}
+                placeholder="Buscar pacote protegido (ex: gms, settings, knox)..."
+                className="w-full rounded-lg border border-rose-900/40 bg-zinc-950 px-3 py-2 text-sm text-zinc-100 placeholder-zinc-500 focus:border-rose-500 focus:outline-none"
+              />
+            </div>
+
+            <div className="max-h-[70vh] overflow-y-auto divide-y divide-zinc-800/70">
+              {loadingPackages ? (
+                <div className="p-10 text-center text-sm text-zinc-400">Carregando...</div>
+              ) : !selectedSerial ? (
+                <div className="p-10 text-center text-sm text-zinc-500">
+                  Pacotes protegidos aparecerão aqui.
+                </div>
+              ) : blockedPackages.length === 0 ? (
+                <div className="p-10 text-center text-sm text-zinc-500">
+                  Nenhum pacote protegido encontrado na busca.
+                </div>
+              ) : (
+                blockedPackages.map((pkg) => (
+                  <div
+                    key={pkg.packageName}
+                    className="flex items-center justify-between gap-3 px-4 py-3"
+                  >
+                    <div className="min-w-0 flex-1">
+                      <code className="block truncate text-xs font-semibold text-zinc-200">
+                        {pkg.packageName}
+                      </code>
+                      <p className="mt-0.5 text-xs text-zinc-400">{pkg.reason}</p>
+                    </div>
+                    <span
+                      title={pkg.reason}
+                      className="shrink-0 rounded-md border border-rose-500/25 bg-rose-500/10 px-2 py-1 text-[11px] font-medium text-rose-300"
+                    >
+                      🔒 Protegido
+                    </span>
+                  </div>
+                ))
+              )}
+            </div>
+          </section>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function StatCard({ title, value, accent }: { title: string; value: number; accent: string }) {
+  return (
+    <div className="rounded-xl border border-zinc-800 bg-zinc-900/60 px-4 py-3">
+      <div className="text-xs text-zinc-400">{title}</div>
+      <div className={`mt-1 text-xl font-bold ${accent}`}>{value}</div>
+    </div>
+  );
+}
