@@ -69,6 +69,14 @@ export default function AdbManager() {
   const [packages, setPackages] = useState<AndroidPackage[]>([]);
   const [loadingPackages, setLoadingPackages] = useState<boolean>(false);
   const [busyPackage, setBusyPackage] = useState<string | null>(null);
+  const [selectedPackages, setSelectedPackages] = useState<Set<string>>(() => new Set());
+  const [batchProgress, setBatchProgress] = useState<{
+    current: number;
+    total: number;
+    currentPackage: string;
+    succeeded: number;
+    failed: number;
+  } | null>(null);
   const [searchRemovable, setSearchRemovable] = useState<string>("");
   const [searchBlocked, setSearchBlocked] = useState<string>("");
   const [tab, setTab] = useState<RemovableTab>("all");
@@ -378,8 +386,76 @@ export default function AdbManager() {
     });
   }, [packages, searchBlocked]);
 
+  useEffect(() => {
+    const installedNames = new Set(packages.filter((p) => p.isInstalled).map((p) => p.packageName));
+    setSelectedPackages((prev) => {
+      if (prev.size === 0) return prev;
+      const next = new Set<string>();
+      for (const name of prev) {
+        if (installedNames.has(name)) next.add(name);
+      }
+      return next.size === prev.size ? prev : next;
+    });
+  }, [packages]);
+
+  const isQueueRunning = Boolean(batchProgress);
+
+  const selectedPackageList = useMemo(
+    () => packages.filter((p) => p.isInstalled && selectedPackages.has(p.packageName)),
+    [packages, selectedPackages],
+  );
+
+  const togglePackageSelection = useCallback((packageName: string) => {
+    setSelectedPackages((prev) => {
+      const next = new Set(prev);
+      if (next.has(packageName)) {
+        next.delete(packageName);
+      } else {
+        next.add(packageName);
+      }
+      return next;
+    });
+  }, []);
+
+  const toggleSelectAllVisible = useCallback((list: AndroidPackage[]) => {
+    const installedNames = list.filter((p) => p.isInstalled).map((p) => p.packageName);
+    if (installedNames.length === 0) return;
+    setSelectedPackages((prev) => {
+      const allSelected = installedNames.every((name) => prev.has(name));
+      const next = new Set(prev);
+      if (allSelected) {
+        for (const name of installedNames) next.delete(name);
+      } else {
+        for (const name of installedNames) next.add(name);
+      }
+      return next;
+    });
+  }, []);
+
+  async function executeUninstall(pkg: AndroidPackage): Promise<string> {
+    const isBlockedSystem = pkg.safety === "blocked";
+    if (mode === "webusb") {
+      const session = webSessionRef.current;
+      if (!session) throw new Error("Dispositivo WebUSB desconectado.");
+      return uninstallWebUsbPackage(session.adb, pkg.packageName, isBlockedSystem);
+    }
+
+    const res = await fetch("/api/packages/uninstall", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        serial: selectedLocalSerial,
+        packageName: pkg.packageName,
+        forceSystem: isBlockedSystem,
+      }),
+    });
+    const data = (await res.json()) as { ok?: boolean; result?: string; error?: string };
+    if (!res.ok) throw new Error(data.error || "Falha ao remover pacote.");
+    return data.result || "Success";
+  }
+
   async function handleUninstall(pkg: AndroidPackage) {
-    if (!isConnected) return;
+    if (!isConnected || isQueueRunning) return;
 
     const isBlockedSystem = pkg.safety === "blocked";
     const confirmText = isBlockedSystem
@@ -393,28 +469,11 @@ export default function AdbManager() {
     setBusyPackage(pkg.packageName);
     setStatusMessage(null);
     try {
+      const result = await executeUninstall(pkg);
+      setStatusMessage({ type: "ok", text: `Removido: ${pkg.packageName} (${result})` });
       if (mode === "webusb") {
-        const session = webSessionRef.current;
-        if (!session) throw new Error("Dispositivo WebUSB desconectado.");
-        const result = await uninstallWebUsbPackage(session.adb, pkg.packageName, isBlockedSystem);
-        setStatusMessage({ type: "ok", text: `Removido: ${pkg.packageName} (${result})` });
         await loadWebUsbPackages();
       } else {
-        const res = await fetch("/api/packages/uninstall", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            serial: selectedLocalSerial,
-            packageName: pkg.packageName,
-            forceSystem: isBlockedSystem,
-          }),
-        });
-        const data = (await res.json()) as { ok?: boolean; result?: string; error?: string };
-        if (!res.ok) throw new Error(data.error || "Falha ao remover pacote.");
-        setStatusMessage({
-          type: "ok",
-          text: `Removido: ${pkg.packageName} (${data.result || "Success"})`,
-        });
         await fetchLocalPackages(selectedLocalSerial);
       }
     } catch (err) {
@@ -424,6 +483,87 @@ export default function AdbManager() {
       });
     } finally {
       setBusyPackage(null);
+    }
+  }
+
+  async function handleBatchUninstall() {
+    if (!isConnected || isQueueRunning || selectedPackageList.length === 0) return;
+
+    const total = selectedPackageList.length;
+    const criticalCount = selectedPackageList.filter((p) => p.safety === "blocked").length;
+    const systemCount = selectedPackageList.filter((p) => p.isSystem).length;
+
+    const preview = selectedPackageList
+      .slice(0, 6)
+      .map((p) => `• ${p.packageName}`)
+      .join("\n");
+    const extraLine = total > 6 ? `\n... e mais ${total - 6} app(s).` : "";
+
+    const warningLine =
+      criticalCount > 0
+        ? `\n\n⚠️ AVISO: ${criticalCount} dos apps selecionados são apps críticos do sistema! Remover apps do sistema pode causar instabilidade ou falhas no aparelho.`
+        : systemCount > 0
+          ? `\n\n⚠️ AVISO: ${systemCount} dos apps selecionados são apps do sistema.`
+          : "";
+
+    const confirmText = `Remover ${total} app(s) em fila para o usuário 0?\n\n${preview}${extraLine}${warningLine}\n\nTem certeza que deseja continuar? (Você poderá restaurar depois na aba "Removidos".)`;
+
+    if (!window.confirm(confirmText)) return;
+
+    setStatusMessage(null);
+    let succeeded = 0;
+    let failed = 0;
+    const errors: string[] = [];
+
+    try {
+      for (let i = 0; i < total; i++) {
+        const pkg = selectedPackageList[i];
+        setBusyPackage(pkg.packageName);
+        setBatchProgress({
+          current: i + 1,
+          total,
+          currentPackage: pkg.packageName,
+          succeeded,
+          failed,
+        });
+
+        try {
+          await executeUninstall(pkg);
+          succeeded += 1;
+          setSelectedPackages((prev) => {
+            if (!prev.has(pkg.packageName)) return prev;
+            const next = new Set(prev);
+            next.delete(pkg.packageName);
+            return next;
+          });
+        } catch (err) {
+          failed += 1;
+          const msg = err instanceof Error ? err.message : "Erro desconhecido";
+          errors.push(`${pkg.packageName}: ${msg}`);
+        }
+      }
+
+      if (mode === "webusb") {
+        await loadWebUsbPackages();
+      } else {
+        await fetchLocalPackages(selectedLocalSerial);
+      }
+
+      if (failed === 0) {
+        setStatusMessage({
+          type: "ok",
+          text: `Fila concluída: ${succeeded} app(s) removido(s) com sucesso.`,
+        });
+      } else {
+        const firstErrors = errors.slice(0, 2).join(" | ");
+        setStatusMessage({
+          type: "error",
+          text: `Fila concluída: ${succeeded} removido(s), ${failed} com falha (${firstErrors}${errors.length > 2 ? "..." : ""}).`,
+        });
+      }
+    } finally {
+      setBusyPackage(null);
+      setBatchProgress(null);
     }
   }
 
@@ -728,7 +868,66 @@ export default function AdbManager() {
           <StatCard title="Removidos" value={counts.removed} accent="text-zinc-400" />
         </section>
 
-        {/* Layout lado a lado: Esquerda = Removíveis | Direita = Protegidos */}
+        {/* Barra de Remoção em Fila (Seleção Múltipla) */}
+        {(selectedPackageList.length > 0 || batchProgress) && (
+          <section className="sticky top-3 z-20 mb-6 rounded-xl border border-rose-500/40 bg-zinc-900/95 p-4 shadow-lg backdrop-blur">
+            {batchProgress ? (
+              <div>
+                <div className="flex flex-wrap items-center justify-between gap-2 text-sm">
+                  <span className="font-medium text-rose-200">
+                    Removendo em fila ({batchProgress.current}/{batchProgress.total}):{" "}
+                    <code className="text-white">{batchProgress.currentPackage}</code>
+                  </span>
+                  <span className="text-xs text-zinc-400">
+                    ✓ {batchProgress.succeeded} removido(s)
+                    {batchProgress.failed > 0 ? ` • ✕ ${batchProgress.failed} falha(s)` : ""}
+                  </span>
+                </div>
+                <div className="mt-2.5 h-2 w-full overflow-hidden rounded-full bg-zinc-800">
+                  <div
+                    className="h-full rounded-full bg-rose-500 transition-all duration-200"
+                    style={{
+                      width: `${Math.round((batchProgress.current / batchProgress.total) * 100)}%`,
+                    }}
+                  />
+                </div>
+              </div>
+            ) : (
+              <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+                <div className="flex flex-wrap items-center gap-2 text-sm">
+                  <span className="font-semibold text-white">
+                    {selectedPackageList.length}{" "}
+                    {selectedPackageList.length === 1 ? "app selecionado" : "apps selecionados"}
+                  </span>
+                  {selectedPackageList.some((p) => p.safety === "blocked") && (
+                    <span className="rounded-full border border-rose-500/40 bg-rose-500/15 px-2.5 py-0.5 text-xs font-medium text-rose-200">
+                      ⚠️ Inclui apps críticos do sistema
+                    </span>
+                  )}
+                </div>
+
+                <div className="flex shrink-0 flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setSelectedPackages(new Set())}
+                    className="rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-1.5 text-xs font-medium text-zinc-300 transition hover:bg-zinc-800"
+                  >
+                    Limpar seleção
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleBatchUninstall()}
+                    className="rounded-lg bg-rose-600 px-4 py-1.5 text-xs font-semibold text-white transition hover:bg-rose-500"
+                  >
+                    Remover em fila ({selectedPackageList.length})
+                  </button>
+                </div>
+              </div>
+            )}
+          </section>
+        )}
+
+        {/* Layout lado a lado: Esquerda = Removíveis | Direita = Apps do Sistema */}
         <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
           {/* Coluna Esquerda: Apps Normais / Removíveis */}
           <section className="flex flex-col overflow-hidden rounded-xl border border-zinc-800 bg-zinc-900/40 lg:col-span-7">
@@ -737,7 +936,20 @@ export default function AdbManager() {
                 <h2 className="text-base font-semibold text-white">
                   Apps Removíveis ({counts.removable})
                 </h2>
-                <span className="text-xs text-zinc-400">Pode desinstalar ou restaurar</span>
+                {tab !== "removed" && removablePackages.length > 0 ? (
+                  <button
+                    type="button"
+                    disabled={isQueueRunning}
+                    onClick={() => toggleSelectAllVisible(removablePackages)}
+                    className="rounded-md border border-zinc-700 bg-zinc-950 px-2.5 py-1 text-xs font-medium text-zinc-300 transition hover:bg-zinc-800 disabled:opacity-50"
+                  >
+                    {removablePackages.every((p) => selectedPackages.has(p.packageName))
+                      ? "Desmarcar visíveis"
+                      : "Selecionar visíveis"}
+                  </button>
+                ) : (
+                  <span className="text-xs text-zinc-400">Pode desinstalar ou restaurar</span>
+                )}
               </div>
 
               <div className="mb-3 flex flex-wrap gap-1.5">
@@ -782,11 +994,25 @@ export default function AdbManager() {
               ) : (
                 removablePackages.map((pkg) => {
                   const isBusy = busyPackage === pkg.packageName;
+                  const isSelected = selectedPackages.has(pkg.packageName);
                   return (
                     <div
                       key={pkg.packageName}
-                      className="flex items-center justify-between gap-3 px-4 py-3 transition hover:bg-zinc-900/80"
+                      className={`flex items-center justify-between gap-3 px-4 py-3 transition hover:bg-zinc-900/80 ${
+                        isSelected ? "bg-sky-500/10" : ""
+                      }`}
                     >
+                      {pkg.isInstalled && (
+                        <input
+                          type="checkbox"
+                          checked={isSelected}
+                          disabled={isQueueRunning || isBusy}
+                          onChange={() => togglePackageSelection(pkg.packageName)}
+                          aria-label={`Selecionar ${pkg.packageName}`}
+                          className="h-4 w-4 shrink-0 cursor-pointer rounded border-zinc-600 bg-zinc-950 accent-sky-500 disabled:cursor-not-allowed disabled:opacity-50"
+                        />
+                      )}
+
                       <div className="min-w-0 flex-1">
                         <div className="flex flex-wrap items-center gap-2">
                           <code className="truncate text-sm font-semibold text-zinc-100">
@@ -805,7 +1031,7 @@ export default function AdbManager() {
                         {!pkg.isInstalled ? (
                           <button
                             type="button"
-                            disabled={isBusy}
+                            disabled={isBusy || isQueueRunning}
                             onClick={() => void handleRestore(pkg)}
                             className="rounded-lg border border-emerald-500/40 bg-emerald-500/15 px-3 py-1.5 text-xs font-medium text-emerald-200 transition hover:bg-emerald-500/25 disabled:opacity-50"
                           >
@@ -814,7 +1040,7 @@ export default function AdbManager() {
                         ) : (
                           <button
                             type="button"
-                            disabled={isBusy}
+                            disabled={isBusy || isQueueRunning}
                             onClick={() => void handleUninstall(pkg)}
                             className={`rounded-lg px-3 py-1.5 text-xs font-medium transition disabled:opacity-50 ${
                               pkg.safety === "caution"
@@ -840,7 +1066,20 @@ export default function AdbManager() {
                 <h2 className="text-base font-semibold text-rose-200">
                   ⚠️ Apps do Sistema ({counts.blocked})
                 </h2>
-                <span className="text-xs text-rose-300/70">Remoção com aviso de confirmação</span>
+                {blockedPackages.length > 0 ? (
+                  <button
+                    type="button"
+                    disabled={isQueueRunning}
+                    onClick={() => toggleSelectAllVisible(blockedPackages)}
+                    className="rounded-md border border-rose-900/60 bg-zinc-950 px-2.5 py-1 text-xs font-medium text-rose-200 transition hover:bg-rose-950/60 disabled:opacity-50"
+                  >
+                    {blockedPackages.every((p) => selectedPackages.has(p.packageName))
+                      ? "Desmarcar visíveis"
+                      : "Selecionar visíveis"}
+                  </button>
+                ) : (
+                  <span className="text-xs text-rose-300/70">Remoção com aviso de confirmação</span>
+                )}
               </div>
 
               <input
@@ -866,11 +1105,22 @@ export default function AdbManager() {
               ) : (
                 blockedPackages.map((pkg) => {
                   const isBusy = busyPackage === pkg.packageName;
+                  const isSelected = selectedPackages.has(pkg.packageName);
                   return (
                     <div
                       key={pkg.packageName}
-                      className="flex items-center justify-between gap-3 px-4 py-3 transition hover:bg-zinc-900/80"
+                      className={`flex items-center justify-between gap-3 px-4 py-3 transition hover:bg-zinc-900/80 ${
+                        isSelected ? "bg-rose-500/10" : ""
+                      }`}
                     >
+                      <input
+                        type="checkbox"
+                        checked={isSelected}
+                        disabled={isQueueRunning || isBusy}
+                        onChange={() => togglePackageSelection(pkg.packageName)}
+                        aria-label={`Selecionar ${pkg.packageName}`}
+                        className="h-4 w-4 shrink-0 cursor-pointer rounded border-rose-700 bg-zinc-950 accent-rose-500 disabled:cursor-not-allowed disabled:opacity-50"
+                      />
                       <div className="min-w-0 flex-1">
                         <code className="block truncate text-xs font-semibold text-zinc-200">
                           {pkg.packageName}
@@ -879,7 +1129,7 @@ export default function AdbManager() {
                       </div>
                       <button
                         type="button"
-                        disabled={isBusy}
+                        disabled={isBusy || isQueueRunning}
                         title={`App do sistema: ${pkg.reason}`}
                         onClick={() => void handleUninstall(pkg)}
                         className="shrink-0 rounded-lg border border-rose-500/40 bg-rose-500/15 px-3 py-1.5 text-xs font-medium text-rose-200 transition hover:bg-rose-500/25 disabled:opacity-50"
