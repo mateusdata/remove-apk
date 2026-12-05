@@ -379,11 +379,13 @@ export default function AdbManager() {
   }, [packages, searchBlocked]);
 
   async function handleUninstall(pkg: AndroidPackage) {
-    if (!isConnected || !pkg.canUninstall) return;
+    if (!isConnected) return;
 
-    const confirmText =
-      pkg.safety === "caution"
-        ? `ATENÇÃO: "${pkg.packageName}" é um pacote de sistema não classificado.\n\nDeseja remover para o usuário 0? (Você poderá restaurar depois.)`
+    const isBlockedSystem = pkg.safety === "blocked";
+    const confirmText = isBlockedSystem
+      ? `⚠️ AVISO: "${pkg.packageName}" é um app do sistema (${pkg.reason}).\n\nRemover apps do sistema pode causar instabilidade ou falhas no aparelho.\nTem certeza que deseja desinstalar para o usuário 0? (Você poderá restaurar depois na aba "Removidos".)`
+      : pkg.safety === "caution" || pkg.isSystem
+        ? `⚠️ AVISO: "${pkg.packageName}" é um app do sistema (${pkg.reason}).\n\nTem certeza que deseja desinstalar para o usuário 0? (Você poderá restaurar depois na aba "Removidos".)`
         : `Remover "${pkg.packageName}" (${pkg.reason}) para o usuário 0?`;
 
     if (!window.confirm(confirmText)) return;
@@ -394,14 +396,18 @@ export default function AdbManager() {
       if (mode === "webusb") {
         const session = webSessionRef.current;
         if (!session) throw new Error("Dispositivo WebUSB desconectado.");
-        const result = await uninstallWebUsbPackage(session.adb, pkg.packageName);
+        const result = await uninstallWebUsbPackage(session.adb, pkg.packageName, isBlockedSystem);
         setStatusMessage({ type: "ok", text: `Removido: ${pkg.packageName} (${result})` });
         await loadWebUsbPackages();
       } else {
         const res = await fetch("/api/packages/uninstall", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ serial: selectedLocalSerial, packageName: pkg.packageName }),
+          body: JSON.stringify({
+            serial: selectedLocalSerial,
+            packageName: pkg.packageName,
+            forceSystem: isBlockedSystem,
+          }),
         });
         const data = (await res.json()) as { ok?: boolean; result?: string; error?: string };
         if (!res.ok) throw new Error(data.error || "Falha ao remover pacote.");
@@ -470,8 +476,8 @@ export default function AdbManager() {
               ADB App Manager &amp; Debloater
             </h1>
             <p className="mt-1 text-sm text-zinc-400">
-              Instale APKs, remova apps à esquerda e mantenha pacotes críticos do sistema protegidos
-              à direita — direto pelo navegador via WebUSB.
+              Instale APKs, remova apps à esquerda e gerencie apps críticos do sistema à direita com
+              aviso de confirmação — direto pelo navegador via WebUSB.
             </p>
           </div>
 
@@ -827,21 +833,21 @@ export default function AdbManager() {
             </div>
           </section>
 
-          {/* Coluna Direita: Protegidos do Sistema */}
+          {/* Coluna Direita: Apps Críticos do Sistema */}
           <section className="flex flex-col overflow-hidden rounded-xl border border-rose-900/40 bg-zinc-900/40 lg:col-span-5">
             <div className="border-b border-rose-900/40 bg-rose-950/20 p-4">
               <div className="mb-3 flex items-center justify-between gap-2">
                 <h2 className="text-base font-semibold text-rose-200">
-                  🔒 Protegidos do Sistema ({counts.blocked})
+                  ⚠️ Apps do Sistema ({counts.blocked})
                 </h2>
-                <span className="text-xs text-rose-300/70">Bloqueados contra remoção</span>
+                <span className="text-xs text-rose-300/70">Remoção com aviso de confirmação</span>
               </div>
 
               <input
                 type="search"
                 value={searchBlocked}
                 onChange={(e) => setSearchBlocked(e.target.value)}
-                placeholder="Buscar pacote protegido (ex: gms, settings, knox)..."
+                placeholder="Buscar app do sistema (ex: gms, settings, knox)..."
                 className="w-full rounded-lg border border-rose-900/40 bg-zinc-950 px-3 py-2 text-sm text-zinc-100 placeholder-zinc-500 focus:border-rose-500 focus:outline-none"
               />
             </div>
@@ -851,32 +857,38 @@ export default function AdbManager() {
                 <div className="p-10 text-center text-sm text-zinc-400">Carregando...</div>
               ) : !isConnected ? (
                 <div className="p-10 text-center text-sm text-zinc-500">
-                  Pacotes protegidos aparecerão aqui.
+                  Apps críticos do sistema aparecerão aqui.
                 </div>
               ) : blockedPackages.length === 0 ? (
                 <div className="p-10 text-center text-sm text-zinc-500">
-                  Nenhum pacote protegido encontrado na busca.
+                  Nenhum app do sistema encontrado na busca.
                 </div>
               ) : (
-                blockedPackages.map((pkg) => (
-                  <div
-                    key={pkg.packageName}
-                    className="flex items-center justify-between gap-3 px-4 py-3"
-                  >
-                    <div className="min-w-0 flex-1">
-                      <code className="block truncate text-xs font-semibold text-zinc-200">
-                        {pkg.packageName}
-                      </code>
-                      <p className="mt-0.5 text-xs text-zinc-400">{pkg.reason}</p>
-                    </div>
-                    <span
-                      title={pkg.reason}
-                      className="shrink-0 rounded-md border border-rose-500/25 bg-rose-500/10 px-2 py-1 text-[11px] font-medium text-rose-300"
+                blockedPackages.map((pkg) => {
+                  const isBusy = busyPackage === pkg.packageName;
+                  return (
+                    <div
+                      key={pkg.packageName}
+                      className="flex items-center justify-between gap-3 px-4 py-3 transition hover:bg-zinc-900/80"
                     >
-                      🔒 Protegido
-                    </span>
-                  </div>
-                ))
+                      <div className="min-w-0 flex-1">
+                        <code className="block truncate text-xs font-semibold text-zinc-200">
+                          {pkg.packageName}
+                        </code>
+                        <p className="mt-0.5 text-xs text-zinc-400">{pkg.reason}</p>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        title={`App do sistema: ${pkg.reason}`}
+                        onClick={() => void handleUninstall(pkg)}
+                        className="shrink-0 rounded-lg border border-rose-500/40 bg-rose-500/15 px-3 py-1.5 text-xs font-medium text-rose-200 transition hover:bg-rose-500/25 disabled:opacity-50"
+                      >
+                        {isBusy ? "Removendo..." : "Remover"}
+                      </button>
+                    </div>
+                  );
+                })
               )}
             </div>
           </section>

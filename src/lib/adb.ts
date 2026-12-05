@@ -153,12 +153,16 @@ export async function listPackages(serial: string): Promise<AndroidPackage[]> {
   return packages;
 }
 
-export async function uninstallPackage(serial: string, packageName: string): Promise<string> {
+export async function uninstallPackage(
+  serial: string,
+  packageName: string,
+  forceSystem = false,
+): Promise<string> {
   const safeSerial = validateSerial(serial);
   const safePackage = validatePackageName(packageName);
 
   const rule = classifyPackage(safePackage, true);
-  if (!rule.canUninstall) {
+  if (!rule.canUninstall && !forceSystem) {
     throw new Error(`Ação bloqueada: "${safePackage}" é um pacote crítico do sistema (${rule.reason}).`);
   }
 

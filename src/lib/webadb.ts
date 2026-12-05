@@ -144,10 +144,14 @@ export async function listWebUsbPackages(adb: Adb): Promise<AndroidPackage[]> {
   return packages;
 }
 
-export async function uninstallWebUsbPackage(adb: Adb, packageName: string): Promise<string> {
+export async function uninstallWebUsbPackage(
+  adb: Adb,
+  packageName: string,
+  forceSystem = false,
+): Promise<string> {
   const safePackage = validatePackageName(packageName);
   const rule = classifyPackage(safePackage, true);
-  if (!rule.canUninstall) {
+  if (!rule.canUninstall && !forceSystem) {
     throw new Error(
       `Ação bloqueada: "${safePackage}" é um pacote crítico do sistema (${rule.reason}).`,
     );

@@ -3,7 +3,11 @@ import { uninstallPackage } from "@/lib/adb";
 
 export async function POST(request: NextRequest) {
   try {
-    const body = (await request.json()) as { serial?: string; packageName?: string };
+    const body = (await request.json()) as {
+      serial?: string;
+      packageName?: string;
+      forceSystem?: boolean;
+    };
     if (!body.serial || !body.packageName) {
       return NextResponse.json(
         { error: "Campos 'serial' e 'packageName' são obrigatórios." },
@@ -11,7 +15,7 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    const result = await uninstallPackage(body.serial, body.packageName);
+    const result = await uninstallPackage(body.serial, body.packageName, Boolean(body.forceSystem));
     return NextResponse.json({ ok: true, result });
   } catch (err) {
     const message = err instanceof Error ? err.message : "Erro ao desinstalar pacote.";
